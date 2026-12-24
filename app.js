@@ -22,7 +22,7 @@ async function shelf(){
   for(const id of ids){const li=document.createElement('li'),o=document.createElement('button'),x=document.createElement('button');
     o.className='o';o.textContent=names[id]||id;x.textContent='Remove';
     o.onclick=async()=>{try{const b=await db('books','readonly',s=>s.get(id));await openBook(b.data,id)}catch{$('msg').textContent='Could not load that book. Open the file again.'}};
-    x.onclick=async()=>{if(x.textContent==='Remove'){x.textContent='Sure?';return}try{await db('books','readwrite',s=>s.delete(id));await wipe(id+'|',id+'|~')}catch{}shelf()};
+    x.onclick=async()=>{if(x.textContent==='Remove'){x.textContent='Sure?';return}try{await db('books','readwrite',s=>s.delete(id));await wipe(id+'|',id+'|~');for(const k in heard)if(k.startsWith(id+'|'))delete heard[k];save('heard',heard);save('prep:'+id,false)}catch{}shelf()};
     li.append(o,x);ul.append(li)}
 }
 
@@ -52,11 +52,13 @@ async function openBook(data,id){
     if(!toc.length&&ncx)for(const p of all(xml(await text(ncx.path)),'navPoint'))add(ncx.path,all(p,'content')[0]?.getAttribute('src'),all(p,'text')[0]?.textContent);
     if(!toc.length)spine.forEach((_,c)=>toc.push({c,hash:'',t:'Section '+(c+1)}));
     book={id,zip,spine,toc,nav:nav?.path,title:all(opf,'title')[0]?.textContent.trim()||id,lang:all(opf,'language')[0]?.textContent.trim()||''};
-    made={};note('');
+    made={};plan={};bad.clear();note('');await sweep();await stock();
     const names=load('names',{});names[id]=book.title;save('names',names);
     $('home').hidden=true;$('read').hidden=false;$('msg').textContent='';
     if(book.lang&&!/^en/i.test(book.lang))note('This book is marked as “'+book.lang+'”. The Kokoro voice here only speaks English.');
     const p=load('pos:'+id,{c:0,i:0});await show(Math.min(p.c,spine.length-1),p.i);
+    if(!load('tip',false)){save('tip',true);note('Double-tap the middle of the page to hide or show the tools. Press and hold a word for its meaning.')}
+    if(load('prep:'+id,false))startPrep();else face2();
     return true;
   }catch(e){$('msg').textContent=e.message||'Could not open that file.'}
 }
@@ -203,7 +205,7 @@ function voiceReady(){return ready??=(async()=>{
   if(eng.startsWith('webgpu')&&!(await navigator.gpu?.requestAdapter().catch(()=>null)))throw Error('This phone’s graphics chip is not supported. In Aa, change the voice engine to Small.');
   loading=true;tell('Getting the voice ready…');
   worker=new Worker('worker.js',{type:'module'});
-  const die=e=>{for(const id in calls)calls[id].no(Error(e));calls={}};
+  const die=e=>{for(const id in calls)calls[id].no(Error(e));calls={};worker?.terminate();worker=ready=null};
   worker.onerror=()=>die('The voice stopped working. It may have run out of memory. Close other apps and try again.');
   worker.onmessage=({data:m})=>{
     if(m.total){tell(m.progress<m.total?'Downloading the voice, first time only: '+Math.round(m.progress/1e6)+' of '+Math.round(m.total/1e6)+' MB':'Starting the voice…');return}
@@ -216,40 +218,68 @@ const hash=s=>{let a=5381,b=52711;for(let i=0;i<s.length;i++){const c=s.charCode
 const flying={};
 // The sound for one clip: from the phone's storage, or made now and then stored.
 function clip(u){
-  const voice=$('voice').value,key=ch(u.c)+'|'+voice+'|'+hash(u.text+u.pause)+u.text.length,label=ch(u.c);
-  return flying[key]??=(async()=>{
-    const old=await db('audio','readonly',s=>s.get(key)).catch(()=>null);if(old)return old.wav;
+  const voice=$('voice').value,k=key(u),label=ch(u.c);
+  return flying[k]??=(async()=>{
+    const old=await db('audio','readonly',s=>s.get(k)).catch(()=>null);if(old)return old.wav;
     await voiceReady();
     const m=await ask({text:u.text,voice,pause:u.pause});
     pace=pace?pace*.8+(m.secs*1000/m.ms)*.2:m.secs*1000/m.ms;save('pace',pace);
-    const wav=new Blob([m.wav],{type:'audio/wav'});
-    await db('audio','readwrite',s=>s.put({key,ch:label,wav})).catch(()=>{if(!clip.full){clip.full=true;note('Phone storage is full, so audio is not being saved.')}});
+    const wav=m.sound;
+    await db('audio','readwrite',s=>s.put({key:k,ch:label,wav})).then(()=>have.add(k)).catch(()=>{if(!clip.full){clip.full=true;note('Phone storage is full, so audio is not being saved.')}});
     return wav;
-  })().finally(()=>delete flying[key]);
+  })().finally(()=>delete flying[k]);
 }
 
-// ================= making audio ahead of the listener =================
-let pumping=false,prep=null,at={c:0,k:0},lock=null;
+// ================= making audio ahead of the listener, or for the whole book =================
+let pumping=false,prep=false,at={c:0,k:0},lock=null,have=new Set(),plan={};const bad=new Set();
 const AHEAD=4500; // characters, about five minutes of speech
+const key=u=>{const v=$('voice').value;if(u.v!==v){u.v=v;u.q=ch(u.c)+'|'+v+'|'+hash(u.text+u.pause)+u.text.length}return u.q};
+const stock=async()=>{have=new Set(book?await db('audio','readonly',s=>s.index('ch').getAllKeys(IDBKeyRange.bound(book.id+'|',book.id+'|~'))).catch(()=>[]):[])};
+const missing=u=>!have.has(key(u))&&!bad.has(key(u));
+async function survey(mine){for(let c=0;c<mine.spine.length;c++){if(plan[c])continue;const m=await build(c).catch(()=>({units:[]}));if(book!==mine||!prep)return;plan[c]=m.units;if(c!==cur&&c!==at.c)delete made[c]}}
 async function pump(){
-  if(pumping)return;pumping=true;const mine=book;
+  if(pumping)return;pumping=true;const mine=book;let fails=0;
   try{
     for(;;){
-      const goal=prep!==null?prep:null;if((!playing&&goal===null)||book!==mine)break;
-      let next=null,done=0,total=0;
-      if(goal!==null){const m=await build(goal),have=new Set(await keys(goal));total=m.units.length;for(const u of m.units){if(have.has(key(u)))done++;else next??=u}
-        if(!next){prep=null;lock?.release().catch(()=>{});lock=null;tell('This chapter is ready to play offline.');continue}
-        tell('Preparing chapter: '+Math.round(done/total*100)+'%'+(pace&&pace<20?', about '+Math.max(1,Math.round(m.units.filter(u=>!have.has(key(u))).reduce((s,u)=>s+u.text.length,0)/15/pace/60))+' min left':''));
-      }else{let room=AHEAD;
-        for(let c=at.c;c<book.spine.length&&room>0&&!next;c++){const m=await build(c),have=new Set(await keys(c));for(let k=c===at.c?at.k:0;k<m.units.length&&room>0;k++){if(!have.has(key(m.units[k]))){next=m.units[k];break}room-=m.units[k].text.length}}
-        if(!next)break;}
-      await clip(next);
+      if(book!==mine||(!playing&&!prep))break;
+      let next=null;
+      if(playing){let room=AHEAD; // what is about to be heard always comes first
+        for(let c=at.c;c<book.spine.length&&room>0&&!next;c++){const m=await build(c);for(let k=c===at.c?at.k:0;k<m.units.length&&room>0;k++){if(missing(m.units[k])){next=m.units[k];break}room-=m.units[k].text.length}}}
+      if(!next&&prep){
+        await survey(mine);if(book!==mine||!prep)continue;
+        const n=book.spine.length;for(let j=0;j<n&&!next;j++){const c=(cur+j)%n;if(heard[ch(c)]!==-1)next=plan[c].find(missing)}
+        face2();
+        if(!next){endPrep();note(bad.size?'The book is ready, except '+bad.size+' short passages the voice could not say.':'The whole book is ready to play offline.');continue}
+      }
+      if(!next)break;
+      try{await clip(next);fails=0}catch(e){if(book!==mine)break;if(++fails>2||!prep)throw e;bad.add(key(next));continue}
+      if(book===mine&&!have.has(key(next))&&next.v===$('voice').value){if(prep){endPrep();note('Phone storage is full, so preparing has stopped. Delete some audio in Aa.')}break}
     }
-  }catch(e){if(book===mine){prep=null;lock?.release().catch(()=>{});lock=null;tell(e.message)}}
-  pumping=false;
+  }catch(e){if(book===mine){endPrep();tell(e.message)}}
+  pumping=false;if(book!==mine&&(playing||prep))pump();
 }
-const key=u=>ch(u.c)+'|'+$('voice').value+'|'+hash(u.text+u.pause)+u.text.length;
-const keys=c=>db('audio','readonly',s=>s.index('ch').getAllKeys(ch(c))).catch(()=>[]);
+async function hold(){try{if(prep&&document.visibilityState==='visible')lock=await navigator.wakeLock?.request('screen')}catch{}}
+document.addEventListener('visibilitychange',hold);
+function startPrep(){prep=true;save('prep:'+book.id,true);bad.clear();hold();face2();pump()}
+function endPrep(){prep=false;if(book)save('prep:'+book.id,false);lock?.release().catch(()=>{});lock=null;face2()}
+const span=s=>s<90?'about a minute':s<5400?'about '+Math.round(s/60)+' minutes':'about '+(s/3600).toFixed(s<36000?1:0)+' hours';
+function face2(){ // progress bar, in the tools and in Aa
+  let done=0,total=0,full=true;if(book)for(let c=0;c<book.spine.length;c++){if(!plan[c]){full=false;continue}if(heard[ch(c)]===-1)continue;for(const u of plan[c]){total+=u.text.length;if(!missing(u))done+=u.text.length}}
+  const pc=total&&full?Math.floor(done/total*100):0;
+  const text=!prep?'':!full?'Checking the book…':'Preparing book: '+pc+'%'+(pace?', '+span((total-done)/15/pace)+' left':'');
+  document.querySelectorAll('.ptext').forEach(e=>e.textContent=text);document.querySelectorAll('.pbar').forEach(e=>e.value=pc);
+  document.querySelector('.job').hidden=document.querySelector('.jobset').hidden=!prep;$('prep').textContent=prep?'Stop preparing':'Prepare whole book';
+}
+// Finished chapters are remembered here: a time, or -1 once their audio has been deleted.
+let heard=load('heard',{});
+const hear=c=>{heard[ch(c)]=Date.now();save('heard',heard);return sweep()};
+async function sweep(){
+  const days=+$('expire').value;if(days<0)return;
+  for(const k in heard)if(heard[k]>0&&Date.now()-heard[k]>=days*864e5){
+    if(days===0&&playing&&k===ch(cur))continue;
+    await wipe(k,k);heard[k]=-1;for(const x of have)if(x.startsWith(k+'|'))have.delete(x)}
+  save('heard',heard);
+}
 
 // ================= player =================
 let run=0,playing=false,paused=false,over=null,unit=null,url=null,sleepAt=0,armed=false;
@@ -271,12 +301,12 @@ async function playFrom(i){
       if(k>=m.units.length){ // next chapter; ones with nothing to say are passed over
         const old=cur;let c=cur+1;for(;c<book.spine.length;c++){if((await build(c)).units.length)break}
         if(me!==run)return;
-        if(c>=book.spine.length){stop();note('End of the book.');return}
+        if(c>=book.spine.length){stop();hear(old);note('End of the book.');return}
         m=await build(c);at={c,k:0};if(!await show(c)||me!==run)return;k=0;
-        if(!$('keepall').checked&&old>0)wipe(book.id+'|',ch(old-1)+'|');
+        hear(old);
         meta();
       }
-      armed=false;const u=unit=m.units[k];at={c:u.c,k};light(u);keep(u.i);
+      armed=false;const u=unit=m.units[k];at={c:u.c,k};if(heard[ch(u.c)]>0)heard[ch(u.c)]=Date.now();light(u);keep(u.i);
       const slow=setTimeout(()=>{if(!loading&&me===run)note('Making the voice…')},700);
       const get=clip(u);pump();
       let wav;try{wav=await get}finally{clearTimeout(slow)}
@@ -302,41 +332,77 @@ if('mediaSession'in navigator)for(const[a,f]of[['play',()=>resume()],['pause',()
 $('file').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
   const data=await f.arrayBuffer(),id=(f.name+' '+f.size).replace(/\|/g,'_');
   if(await openBook(data,id)){try{await db('books','readwrite',s=>s.put({id,data}))}catch{note('No room to save this book on the phone. You can still read it now.')}navigator.storage?.persist?.().catch(()=>{})}};
-$('back').onclick=()=>{if(!playing)keep();stop();prep=null;turn++;$('read').hidden=true;$('home').hidden=false;shelf()};
+$('back').onclick=()=>{if(!playing)keep();stop();prep=false;lock?.release().catch(()=>{});lock=null;turn++;$('dict').hidden=true;book=null;$('read').hidden=true;$('home').hidden=false;shelf()};
 $('prev').onclick=()=>jump(cur-1);$('next').onclick=$('more').onclick=()=>jump(cur+1);
 async function jump(c,h){const was=playing&&!paused;stop();if(await go(c,h)&&was)playFrom(h?top1():0)}
 $('rew').onclick=()=>step(-1);$('fwd').onclick=()=>step(1);
 $('play').onclick=()=>{if(!playing){note('');playFrom(top1())}else if(paused){note('');resume()}else pause()};
-$('text').onclick=e=>{if(!playing||String(getSelection()))return;const i=blocks.indexOf(e.target.closest(B));if(i>=0)playFrom(i)};
+// One tap: while listening, read from that paragraph. Two taps in the middle: hide or show the tools.
+let tap=0,wait;
+function tools(on){const p=$('page'),y=p.getBoundingClientRect().top;$('tools').hidden=!on;p.scrollTop+=p.getBoundingClientRect().top-y;save('tools',on)}
+$('page').onclick=e=>{
+  if(e.target.closest('a,button'))return;
+  const r=$('page').getBoundingClientRect(),x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height,now=e.timeStamp;
+  if(now-tap<350&&x>.2&&x<.8&&y>.15&&y<.85){tap=0;clearTimeout(wait);getSelection().removeAllRanges();$('dict').hidden=true;tools($('tools').hidden);return}
+  tap=now;clearTimeout(wait);if(String(getSelection()))return;
+  if(!$('dict').hidden){$('dict').hidden=true;return}
+  const i=blocks.indexOf(e.target.closest(B));if(playing&&i>=0)wait=setTimeout(()=>{if(playing)playFrom(i)},360)};
+$('tools').hidden=!load('tools',true);
+
+// ================= dictionary (WordNet, works offline) =================
+let words;
+const wordList=()=>words??=fetch('dictionary.bin').then(r=>{if(!r.ok)throw 0;return new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).text()}).catch(e=>{words=null;throw e});
+function find(list,w){
+  const get=x=>{const i=list.indexOf('\n'+x+'\t');if(i<0)return null;const l=list.slice(i+1,list.indexOf('\n',i+1)).split('\t');return l[1][0]==='='?get(l[1].slice(1)):{word:l[0],defs:l.slice(1).map(d=>d.split('|'))}};
+  const tries=[w];for(const[a,b]of[[/['’]s?$/,''],[/ies$/,'y'],[/ied$/,'y'],[/ves$/,'f'],[/es$/,''],[/s$/,''],[/(.)\1(ed|ing|er|est)$/,'$1'],[/ed$/,'e'],[/ed$/,''],[/ing$/,'e'],[/ing$/,''],[/iest$/,'y'],[/ier$/,'y'],[/est$/,''],[/er$/,''],[/ly$/,'']])if(a.test(w))tries.push(w.replace(a,b));
+  for(const t of tries){const r=t.length>1||t===w?get(t):null;if(r)return r}return null;
+}
+let pick;
+document.addEventListener('selectionchange',()=>{clearTimeout(pick);pick=setTimeout(async()=>{
+  const s=getSelection(),raw=String(s).replace(/\u00ad/g,'').trim().replace(/^[^\p{L}]+|[^\p{L}]+$/gu,'');
+  if(!raw||raw.length>40||!/^[\p{L}'’-]+$/u.test(raw)||!$('text').contains(s.anchorNode))return;
+  const box=$('dict'),ol=box.querySelector('ol'),line=t=>{const l=document.createElement('p');l.textContent=t;ol.replaceChildren(l)};
+  box.querySelector('b').textContent=raw;box.querySelector('a').href='https://www.google.com/search?q='+encodeURIComponent('define '+raw);line('Looking it up…');box.hidden=false;
+  try{const list=await wordList(),r=find(list,raw.toLowerCase().replace(/’/g,"'"));if(box.querySelector('b').textContent!==raw)return;
+    if(!r)return line('Not in the offline dictionary.');
+    if(r.word!==raw.toLowerCase())box.querySelector('b').textContent=raw+' → '+r.word;
+    ol.replaceChildren(...r.defs.map(([p,d])=>{const l=document.createElement('li'),i=document.createElement('i');i.textContent=p+' ';l.append(i,d);return l}));box.scrollTop=0}
+  catch{line('The dictionary needs internet the first time. Connect and try again.')}
+},300)});
+$('shut').onclick=()=>{$('dict').hidden=true;getSelection().removeAllRanges()};
 $('list').onclick=()=>{const now=book.toc.reduce((a,t,k)=>t.c<=cur?k:a,-1);
   $('toc').replaceChildren(...book.toc.map((t,k)=>{const b=document.createElement('button');b.textContent=t.t;if(k===now)b.className='now';b.onclick=()=>{$('toc').close();jump(t.c,t.hash)};return b}));
   $('toc').showModal();$('toc').querySelector('.now')?.scrollIntoView({block:'center'})};
-$('opts').onclick=()=>{$('hint').textContent=pace?'Your phone makes speech at '+pace.toFixed(1)+'× listening speed.'+(pace<1.2?' That is tight, so tap Prepare chapter before you listen, or try the Faster engine.':''):'The first time you listen, the voice is downloaded. Use Wi-Fi.';$('prep').textContent=prep===null?'Prepare chapter':'Stop preparing';$('set').showModal()};
+$('opts').onclick=()=>{$('hint').textContent=pace?'Your phone makes speech at '+pace.toFixed(1)+'× listening speed.'+(pace<1.2?' That is tight, so tap Prepare whole book before you listen, or try the Faster engine.':''):'The first time you listen, the voice is downloaded. Use Wi-Fi.';face2();$('dict').hidden=true;$('set').showModal()};
 $('done').onclick=()=>$('set').close();
 for(const i of['toc','set'])$(i).onclick=e=>{if(e.target===$(i))$(i).close()};
-$('prep').onclick=async()=>{if(prep!==null){prep=null;lock?.release().catch(()=>{});lock=null;tell('');$('prep').textContent='Prepare chapter';return}
-  prep=cur;$('prep').textContent='Stop preparing';try{lock=await navigator.wakeLock?.request('screen')}catch{}tell('Preparing chapter…');pump()};
+$('prep').onclick=()=>prep?endPrep():startPrep();$('halt').onclick=()=>endPrep();
 $('try').onclick=async()=>{stop();const me=run;$('hint').textContent='Making a sample…';
   try{const m=await build(cur),u=m.units.find(u=>u.text.length>30)||m.units[0]||{c:cur,text:'This is how I sound when I read your book.',pause:.1},w=await clip(u);if(me!==run)return;
     if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(w);audio.src=url;audio.playbackRate=+$('rate').value;await audio.play();$('hint').textContent=''}
   catch(e){$('hint').textContent=e.message}};
 let size=load('size',19);const setSize=d=>{const a=blocks[top1()];size=Math.min(34,Math.max(14,size+d));$('text').style.fontSize=size+'px';save('size',size);if(d)a?.scrollIntoView()};
 $('less').onclick=()=>setSize(-2);$('plus').onclick=()=>setSize(2);setSize(0);
-$('voice').value=load('voice','af_heart');$('rate').value=load('rate','0.9');$('colour').value=load('colour','');$('engine').value=load('engine','wasm:q8');$('skip').checked=load('skip',true);$('keepall').checked=load('keepall',false);
+$('voice').value=load('voice','af_heart');$('rate').value=load('rate','0.9');$('colour').value=load('colour','');$('engine').value=load('engine','wasm:q8');$('skip').checked=load('skip',true);$('expire').value=load('expire','7');$('just').checked=load('just',true);$('side').value=load('side','20px');
 const paint=()=>{$('read').dataset.c=$('colour').value;save('colour',$('colour').value)};$('colour').onchange=paint;paint();
 $('rate').onchange=()=>{save('rate',$('rate').value);audio.defaultPlaybackRate=audio.playbackRate=+$('rate').value};
-const again=()=>{const i=unit?.i,was=playing&&!paused;stop();if(was)playFrom(i??top1())};
+const again=()=>{const i=unit?.i,was=playing&&!paused;bad.clear();stop();face2();if(was)playFrom(i??top1());else if(prep)pump()};
 $('voice').onchange=()=>{save('voice',$('voice').value);again()};
-$('engine').onchange=()=>{save('engine',$('engine').value);stop();prep=null;for(const id in calls)calls[id].no(Error('Voice engine changed.'));calls={};worker?.terminate();worker=ready=null;pace=null;save('pace',null)};
-$('keepall').onchange=()=>save('keepall',$('keepall').checked);
-$('skip').onchange=async()=>{save('skip',$('skip').checked);const i=unit?.i??top1(),was=playing&&!paused;stop();made={};await show(cur,i);if(was)playFrom(i)};
+$('engine').onchange=()=>{save('engine',$('engine').value);stop();endPrep();for(const id in calls)calls[id].no(Error('Voice engine changed.'));calls={};worker?.terminate();worker=ready=null;pace=null;save('pace',null)};
+$('expire').onchange=()=>{save('expire',$('expire').value);sweep()};
+const lay=()=>{const a=blocks[top1()],y=$('page').scrollTop;$('text').classList.toggle('just',$('just').checked);$('text').style.setProperty('--side',$('side').value);save('just',$('just').checked);save('side',$('side').value);if(y>0)a?.scrollIntoView()};
+$('just').onchange=$('side').onchange=lay;lay();
+$('wipe').onclick=async()=>{const b=$('wipe');if(b.textContent!=='Sure? Tap again'){const t=b.textContent;b.textContent='Sure? Tap again';setTimeout(()=>b.textContent=t,4000);return}stop();endPrep();await wipe(book.id+'|',book.id+'|~');await stock();$('hint').textContent='The audio for this book is deleted. The book itself is kept.'};
+$('skip').onchange=async()=>{save('skip',$('skip').checked);const i=unit?.i??top1(),was=playing&&!paused;stop();made={};plan={};await show(cur,i);if(was)playFrom(i);else if(prep)pump()};
 $('sleep').onchange=()=>{const m=+$('sleep').value;sleepAt=m?Date.now()+m*6e4:0};
 shelf();
+
+sweep();setInterval(sweep,36e5);
 
 // ================= install and offline =================
 let ask2install;addEventListener('beforeinstallprompt',e=>{e.preventDefault();ask2install=e;$('install').hidden=false});
 $('install').onclick=()=>{ask2install?.prompt();$('install').hidden=true};
-if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{
+if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').then(r=>{let had=!!navigator.serviceWorker.controller;navigator.serviceWorker.addEventListener('controllerchange',()=>{if(had&&!book)location.reload();had=true})}).then(()=>navigator.serviceWorker.ready).then(()=>{
   // one reload after the first visit switches on multi-core voice generation
   if(!crossOriginIsolated&&!sessionStorage.getItem('iso')&&!book){sessionStorage.setItem('iso','1');location.reload()}
 }).catch(()=>{});
