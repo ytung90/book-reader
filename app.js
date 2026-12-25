@@ -22,7 +22,7 @@ async function shelf(){
   for(const id of ids){const li=document.createElement('li'),o=document.createElement('button'),x=document.createElement('button');
     o.className='o';o.textContent=names[id]||id;x.textContent='Remove';
     o.onclick=async()=>{try{const b=await db('books','readonly',s=>s.get(id));await openBook(b.data,id)}catch{$('msg').textContent='Could not load that book. Open the file again.'}};
-    x.onclick=async()=>{if(x.textContent==='Remove'){x.textContent='Sure?';return}try{await db('books','readwrite',s=>s.delete(id));await wipe(id+'|',id+'|~');for(const k in heard)if(k.startsWith(id+'|'))delete heard[k];save('heard',heard);save('prep:'+id,false)}catch{}shelf()};
+    x.onclick=async()=>{if(x.textContent==='Remove'){x.textContent='Sure?';return}try{await db('books','readwrite',s=>s.delete(id));await wipe(id+'|',id+'|~');for(const k in heard)if(k.startsWith(id+'|'))delete heard[k];save('heard',heard);save('prep:'+id,false);localStorage.removeItem('pack:'+id)}catch{}shelf()};
     li.append(o,x);ul.append(li)}
 }
 
@@ -52,6 +52,7 @@ async function openBook(data,id){
     if(!toc.length&&ncx)for(const p of all(xml(await text(ncx.path)),'navPoint'))add(ncx.path,all(p,'content')[0]?.getAttribute('src'),all(p,'text')[0]?.textContent);
     if(!toc.length)spine.forEach((_,c)=>toc.push({c,hash:'',t:'Section '+(c+1)}));
     book={id,zip,spine,toc,nav:nav?.path,title:all(opf,'title')[0]?.textContent.trim()||id,lang:all(opf,'language')[0]?.textContent.trim()||''};
+    const pk=load('pack:'+id,null);$('voice').value=pk?.voice||load('voice','af_heart');$('skip').checked=pk?pk.skip:load('skip',true);
     made={};scope=[];bad.clear();note('');await sweep();await stock();
     const names=load('names',{});names[id]=book.title;save('names',names);
     $('home').hidden=true;$('read').hidden=false;$('msg').textContent='';
@@ -386,8 +387,26 @@ if('mediaSession'in navigator)for(const[a,f]of[['play',()=>resume()],['pause',()
 
 // ================= controls =================
 $('file').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
+  if(await(f.slice(0,8).text())==='BRPACK1\n')return unpack(f);
   const data=await f.arrayBuffer(),id=(f.name+' '+f.size).replace(/\|/g,'_');
   if(await openBook(data,id)){try{await db('books','readwrite',s=>s.put({id,data}))}catch{note('No room to save this book on the phone. You can still read it now.')}navigator.storage?.persist?.().catch(()=>{})}};
+// A book made by the PC app: the EPUB and all its audio in one file.
+async function unpack(f){
+  const say=t=>$('msg').textContent=t;
+  try{
+    say('Reading the file…');const n=new DataView(await f.slice(8,12).arrayBuffer()).getUint32(0,true),h=JSON.parse(await f.slice(12,12+n).text()),base=12+n;
+    const last=h.clips.at(-1),end=base+Math.max(h.epub[0]+h.epub[1],last?last[2]+last[3]:0);if(f.size<end)throw Error('This file is incomplete. Copy it to the phone again.');
+    const room=await navigator.storage?.estimate?.().catch(()=>null);if(room&&room.quota-room.usage<f.size*1.1)throw Error('Not enough free space on this phone for this book.');
+    navigator.storage?.persist?.().catch(()=>{});
+    const data=await f.slice(base+h.epub[0],base+h.epub[0]+h.epub[1]).arrayBuffer();
+    for(let i=0;i<h.clips.length;i+=200){const part=h.clips.slice(i,i+200),a=part[0][2],z=part.at(-1),b=await f.slice(base+a,base+z[2]+z[3]).arrayBuffer();
+      await db('audio','readwrite',s=>{for(const[k,c,o,l]of part)s.put({key:h.id+'|'+k,ch:h.id+'|'+String(c).padStart(4,'0'),wav:new Blob([b.slice(o-a,o-a+l)],{type:'audio/ogg; codecs=opus'})})});
+      say('Copying the audio: '+Math.round(Math.min(h.clips.length,i+200)/h.clips.length*100)+'%')}
+    await db('books','readwrite',s=>s.put({id:h.id,data}));
+    for(const k in heard)if(k.startsWith(h.id+'|'))delete heard[k];save('heard',heard);save('pack:'+h.id,{voice:h.voice,skip:h.skip});
+    if(await openBook(data,h.id))note('Ready. All the audio is on this phone, so it plays offline.');
+  }catch(e){say(e?.name==='QuotaExceededError'?'Not enough free space on this phone for this book.':e?.message||'Could not read that file.');shelf()}
+}
 $('back').onclick=()=>{if(!playing)keep();prep=false;stop();turn++;$('dict').hidden=true;book=null;$('read').hidden=true;$('home').hidden=false;shelf()};
 $('prev').onclick=()=>jump(cur-1);$('next').onclick=$('more').onclick=()=>jump(cur+1);
 async function jump(c,h){const was=playing&&!paused;stop();if(await go(c,h)&&was)playFrom(h?top1():0)}
@@ -443,7 +462,7 @@ $('voice').value=load('voice','af_heart');$('rate').value=load('rate','0.9');$('
 const paint=()=>{$('read').dataset.c=$('colour').value;save('colour',$('colour').value)};$('colour').onchange=paint;paint();
 $('rate').onchange=()=>{save('rate',$('rate').value);audio.defaultPlaybackRate=audio.playbackRate=+$('rate').value};
 const again=()=>{const i=unit?.i,was=playing&&!paused;bad.clear();stop();face2();if(was)playFrom(i??top1());else if(prep)pump()};
-$('voice').onchange=()=>{save('voice',$('voice').value);again()};
+$('voice').onchange=()=>{const pk=book&&load('pack:'+book.id,null);if(pk&&pk.voice!==$('voice').value)$('hint').textContent='This book’s audio was made on your PC with another voice. This voice has to be made on the phone, which is slow.';save('voice',$('voice').value);again()};
 $('engine').onchange=()=>{save('engine',$('engine').value);stop();endPrep();for(const id in calls)calls[id].no(Error('Voice engine changed.'));calls={};worker?.terminate();worker=ready=null;pace=null;save('pace',null)};
 $('awake').checked=load('awake',true);$('awake').onchange=()=>{save('awake',$('awake').checked);hold()};
 $('expire').onchange=()=>{save('expire',$('expire').value);sweep()};
