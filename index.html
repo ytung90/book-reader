@@ -78,6 +78,7 @@ select{border:1px solid var(--line);padding:0 10px;font-size:16px;background:var
 <label>Voice <select id="voice"></select></label>
 <label>Speed <select id="rate"><option>0.7</option><option>0.8</option><option>0.9</option><option>1</option><option>1.1</option><option>1.25</option><option>1.5</option><option>1.75</option><option>2</option></select></label>
 <label>Skip citations and notes <input type="checkbox" id="skip"></label>
+<label>Keep screen on while listening <input type="checkbox" id="awake"></label>
 <label>Sleep timer <select id="sleep"><option value="0">Off</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select></label>
 <label>Text size <span><button id="less" aria-label="Smaller text">A−</button><button id="plus" aria-label="Larger text">A+</button></span></label>
 <label>Justify text <input type="checkbox" id="just"></label>
@@ -86,7 +87,7 @@ select{border:1px solid var(--line);padding:0 10px;font-size:16px;background:var
 <label>Voice engine <select id="engine"><option value="wasm:q8">Small (90 MB)</option><option value="wasm:fp32">Faster (330 MB)</option><option value="webgpu:fp32">Graphics chip (330 MB)</option></select></label>
 <label>Delete audio <select id="expire"><option value="7">1 week after listening</option><option value="1">1 day after listening</option><option value="0">Right after listening</option><option value="-1">Never</option></select></label>
 <div class="jobset"><span class="ptext"></span><progress class="pbar" max="100" value="0" aria-label="Audio prepared"></progress></div>
-<div class="end"><button id="try">Try voice</button><button id="prep">Prepare whole book</button><button id="wipe">Delete this book’s audio</button><button id="done">Done</button></div>
+<div class="end"><button id="try">Try voice</button><button id="prep">Prepare chapters</button><button id="wipe">Delete this book’s audio</button><button id="done">Done</button></div>
 <p id="hint" role="status"></p></dialog>
 </section>
 <audio id="audio" preload="auto"></audio>

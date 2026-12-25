@@ -27,7 +27,7 @@ async function shelf(){
 }
 
 // ================= EPUB parsing =================
-let book=null,cur=0,blocks=[],turn=0;
+let book=null,onPage=-1,cur=0,blocks=[],turn=0;
 const all=(n,t)=>[...n.getElementsByTagNameNS('*',t)];
 const xml=s=>new DOMParser().parseFromString(s,'application/xml');
 const page=s=>{const d=new DOMParser().parseFromString(s,'application/xhtml+xml');return d.getElementsByTagName('parsererror').length?new DOMParser().parseFromString(s,'text/html'):d};
@@ -52,7 +52,7 @@ async function openBook(data,id){
     if(!toc.length&&ncx)for(const p of all(xml(await text(ncx.path)),'navPoint'))add(ncx.path,all(p,'content')[0]?.getAttribute('src'),all(p,'text')[0]?.textContent);
     if(!toc.length)spine.forEach((_,c)=>toc.push({c,hash:'',t:'Section '+(c+1)}));
     book={id,zip,spine,toc,nav:nav?.path,title:all(opf,'title')[0]?.textContent.trim()||id,lang:all(opf,'language')[0]?.textContent.trim()||''};
-    made={};plan={};bad.clear();note('');await sweep();await stock();
+    made={};scope=[];bad.clear();note('');await sweep();await stock();
     const names=load('names',{});names[id]=book.title;save('names',names);
     $('home').hidden=true;$('read').hidden=false;$('msg').textContent='';
     if(book.lang&&!/^en/i.test(book.lang))note('This book is marked as “'+book.lang+'”. The Kokoro voice here only speaks English.');
@@ -181,7 +181,7 @@ function forget(keepFrom=-1){for(const c in made)if(+c!==cur&&(+c<keepFrom||keep
 async function show(c,at=0,hash=''){
   const my=++turn;cur=c;forget(c);
   const m=await build(c);if(my!==turn)return false;
-  $('text').lang=book.lang;$('text').replaceChildren(m.box);
+  $('text').lang=book.lang;$('text').replaceChildren(m.box);onPage=c;
   if(m.jobs.length){await Promise.all(m.jobs.splice(0).map(j=>j()));if(my!==turn)return false}
   blocks=m.list;
   const h=hash&&document.getElementById('b-'+hash);
@@ -230,45 +230,49 @@ function clip(u){
   })().finally(()=>delete flying[k]);
 }
 
-// ================= making audio ahead of the listener, or for the whole book =================
-let pumping=false,prep=false,at={c:0,k:0},lock=null,have=new Set(),plan={};const bad=new Set();
-const AHEAD=4500; // characters, about five minutes of speech
+// ================= making audio ahead: this chapter and the next one =================
+let pumping=false,prep=false,at={c:0,k:0},lock=null,have=new Set(),scope=[];const bad=new Set();
+const AHEAD=110000; // most characters made ahead, about two hours, for books stored as one huge chapter
 const key=u=>{const v=$('voice').value;if(u.v!==v){u.v=v;u.q=ch(u.c)+'|'+v+'|'+hash(u.text+u.pause)+u.text.length}return u.q};
 const stock=async()=>{have=new Set(book?await db('audio','readonly',s=>s.index('ch').getAllKeys(IDBKeyRange.bound(book.id+'|',book.id+'|~'))).catch(()=>[]):[])};
 const missing=u=>!have.has(key(u))&&!bad.has(key(u));
-async function survey(mine){for(let c=0;c<mine.spine.length;c++){if(plan[c])continue;const m=await build(c).catch(()=>({units:[]}));if(book!==mine||!prep)return;plan[c]=m.units;if(c!==cur&&c!==at.c)delete made[c]}}
+// Clips still to come, from here to the end of the next chapter that has something to say.
+async function coming(){
+  const from=playing?at:{c:cur,k:0},l=[];let room=AHEAD,chapters=0;
+  for(let c=from.c;c<book.spine.length&&chapters<2&&room>0;c++){const m=await build(c).catch(()=>({units:[]}));if(!book)return[];
+    if(m.units.length)chapters++;for(let k=c===from.c?from.k:0;k<m.units.length&&room>0;k++){l.push(m.units[k]);room-=m.units[k].text.length}}
+  return l;
+}
 async function pump(){
   if(pumping)return;pumping=true;const mine=book;let fails=0;
   try{
     for(;;){
-      if(book!==mine||(!playing&&!prep))break;
-      let next=null;
-      if(playing){let room=AHEAD; // what is about to be heard always comes first
-        for(let c=at.c;c<book.spine.length&&room>0&&!next;c++){const m=await build(c);for(let k=c===at.c?at.k:0;k<m.units.length&&room>0;k++){if(missing(m.units[k])){next=m.units[k];break}room-=m.units[k].text.length}}}
-      if(!next&&prep){
-        await survey(mine);if(book!==mine||!prep)continue;
-        const n=book.spine.length;for(let j=0;j<n&&!next;j++){const c=(cur+j)%n;if(heard[ch(c)]!==-1)next=plan[c].find(missing)}
-        face2();
-        if(!next){endPrep();note(bad.size?'The book is ready, except '+bad.size+' short passages the voice could not say.':'The whole book is ready to play offline.');continue}
-      }
-      if(!next)break;
-      try{await clip(next);fails=0}catch(e){if(book!==mine)break;if(++fails>2||!prep)throw e;bad.add(key(next));continue}
-      if(book===mine&&!have.has(key(next))&&next.v===$('voice').value){if(prep){endPrep();note('Phone storage is full, so preparing has stopped. Delete some audio in Aa.')}break}
+      if(!mine||book!==mine||(!playing&&!prep))break;
+      const l=await coming();if(book!==mine)break;scope=l;const next=l.find(missing);face2();
+      if(!next){if(prep){endPrep();if(!playing)note('This chapter and the next are ready to play.')}break}
+      try{await clip(next);fails=0}catch(e){if(book!==mine)break;if(!ready||++fails>2)throw e;bad.add(key(next));continue}
+      if(book===mine&&!have.has(key(next))&&next.v===$('voice').value){endPrep();note('Phone storage is full, so no more audio can be made ahead. Delete some audio in Aa.');break}
     }
-  }catch(e){if(book===mine){endPrep();tell(e.message)}}
-  pumping=false;if(book!==mine&&(playing||prep))pump();
+  }catch(e){if(book===mine){endPrep();if(!playing)tell(e.message)}}
+  pumping=false;face2();if(book&&book!==mine&&(playing||prep))pump();
 }
-async function hold(){try{if(prep&&document.visibilityState==='visible')lock=await navigator.wakeLock?.request('screen')}catch{}}
+// Keeps the screen on while listening (if switched on in Aa) or while preparing.
+async function hold(){
+  const want=prep||(playing&&!paused&&$('awake').checked);
+  if(!want){lock?.release().catch(()=>{});lock=null;return}
+  if(document.visibilityState!=='visible'||(lock&&!lock.released))return;
+  try{const l=await navigator.wakeLock?.request('screen');if(lock&&!lock.released)l?.release();else lock=l;if(!(prep||(playing&&!paused&&$('awake').checked)))hold()}catch{}
+}
 document.addEventListener('visibilitychange',hold);
 function startPrep(){prep=true;save('prep:'+book.id,true);bad.clear();hold();face2();pump()}
-function endPrep(){prep=false;if(book)save('prep:'+book.id,false);lock?.release().catch(()=>{});lock=null;face2()}
-const span=s=>s<90?'about a minute':s<5400?'about '+Math.round(s/60)+' minutes':'about '+(s/3600).toFixed(s<36000?1:0)+' hours';
+function endPrep(){prep=false;if(book)save('prep:'+book.id,false);hold();face2()}
+const span=s=>s<90?'about a minute':s<5400?'about '+Math.round(s/60)+' minutes':'about '+(s/3600).toFixed(1)+' hours';
 function face2(){ // progress bar, in the tools and in Aa
-  let done=0,total=0,full=true;if(book)for(let c=0;c<book.spine.length;c++){if(!plan[c]){full=false;continue}if(heard[ch(c)]===-1)continue;for(const u of plan[c]){total+=u.text.length;if(!missing(u))done+=u.text.length}}
-  const pc=total&&full?Math.floor(done/total*100):0;
-  const text=!prep?'':!full?'Checking the book…':'Preparing book: '+pc+'%'+(pace?', '+span((total-done)/15/pace)+' left':'');
+  let done=0,total=0;for(const u of scope){total+=u.text.length;if(!missing(u))done+=u.text.length}
+  const pc=total?Math.floor(done/total*100):0,busy=prep||(pumping&&playing);
+  const text=!total?'Checking the chapters…':'This chapter and the next: '+pc+'%'+(pace&&done<total?', '+span((total-done)/15/pace)+' left':'');
   document.querySelectorAll('.ptext').forEach(e=>e.textContent=text);document.querySelectorAll('.pbar').forEach(e=>e.value=pc);
-  document.querySelector('.job').hidden=document.querySelector('.jobset').hidden=!prep;$('prep').textContent=prep?'Stop preparing':'Prepare whole book';
+  document.querySelector('.job').hidden=!prep;document.querySelector('.jobset').hidden=!busy;$('prep').textContent=prep?'Stop preparing':'Prepare chapters';
 }
 // Finished chapters are remembered here: a time, or -1 once their audio has been deleted.
 let heard=load('heard',{});
@@ -281,44 +285,96 @@ async function sweep(){
   save('heard',heard);
 }
 
+// ================= long tracks =================
+// Prepared clips are joined into one continuous sound file, so there is no gap in which Android could pause the app.
+const TOC=b=>{const c=b[0]>>3,n=[1,2,2,(b[1]||0)&63][b[0]&3];return n*(c<12?[10,20,40,60][c&3]:c<16?[10,20][c&1]:[2.5,5,10,20][c&3])*48};
+const CRC=new Uint32Array(256).map((_,i)=>{let r=i<<24;for(let k=0;k<8;k++)r=r&0x80000000?(r<<1)^0x04c11db7:r<<1;return r>>>0});
+function packets(b){const out=[];let part=[];for(let o=0;o+27<=b.length;){const n=b[o+26];let p=o+27+n;for(let i=0;i<n;i++){const z=b[o+27+i];part.push(b.subarray(p,p+z));p+=z;if(z<255){out.push(part.length===1?part[0]:new Uint8Array(part.flatMap(x=>[...x])));part=[]}}o=p}return out}
+function joinOpus(files){
+  const out=[],starts=[];let no=0,at=0,list=[],segs=0,head=null;
+  const page=(flag)=>{const lace=[];for(const p of list){let n=p.length;while(n>=255){lace.push(255);n-=255}lace.push(n)}
+    const b=new Uint8Array(27+lace.length+list.reduce((s,p)=>s+p.length,0)),v=new DataView(b.buffer);b.set([79,103,103,83,0,flag]);v.setBigInt64(6,BigInt(Math.round(no<2?0:at)),true);v.setUint32(14,1,true);v.setUint32(18,no++,true);b[26]=lace.length;b.set(lace,27);
+    let o=27+lace.length;for(const p of list){b.set(p,o);o+=p.length}let c=0;for(let i=0;i<b.length;i++)c=(c<<8^CRC[c>>>24^b[i]])>>>0;v.setUint32(22,c,true);out.push(b);list=[];segs=0};
+  files.forEach((f,i)=>{const p=packets(f);if(!head){head=p[0];list=[p[0]];page(2);list=[p[1]];page(0)}
+    starts.push(at/48000);p.slice(2).forEach(q=>{const n=Math.floor(q.length/255)+1;if(segs+n>200)page(0);list.push(q);segs+=n;at+=TOC(q)})});
+  page(4);return{blob:new Blob(out,{type:'audio/ogg; codecs=opus'}),starts,secs:at/48000};
+}
+function joinWav(files){
+  const rate=new DataView(files[0].buffer,files[0].byteOffset).getUint32(24,true),starts=[];let n=0;for(const f of files){starts.push(n/2/rate);n+=f.length-44}
+  const h=files[0].slice(0,44),v=new DataView(h.buffer);v.setUint32(4,36+n,true);v.setUint32(40,n,true);
+  return{blob:new Blob([h,...files.map(f=>f.subarray(44))],{type:'audio/wav'}),starts,secs:n/2/rate};
+}
+// One track from clip k onward: every clip already made, in a row, up to the end of the chapter.
+async function track(m,c,k,first){
+  const list=[];let end=k;while(end<m.units.length&&have.has(key(m.units[end])))list.push(key(m.units[end++]));
+  let blobs=[];
+  if(list.length)try{const d=await store();blobs=await new Promise((ok,no)=>{const t=d.transaction('audio','readonly'),s=t.objectStore('audio'),q=list.map(x=>s.get(x));t.oncomplete=()=>ok(q.map(r=>r.result?.wav));t.onerror=t.onabort=()=>no(t.error)})}catch{}
+  const gap=blobs.findIndex(b=>!b);if(gap>=0)blobs.length=gap;if(!blobs.length){if(!first)return null;blobs=[first]}
+  let n=1,size=blobs[0].size;while(n<blobs.length&&blobs[n].type===blobs[0].type&&size+blobs[n].size<6e7)size+=blobs[n++].size;blobs.length=n;
+  const files=(await Promise.all(blobs.map(b=>b.arrayBuffer()))).map(b=>new Uint8Array(b));
+  return{...(/ogg/.test(blobs[0].type)?joinOpus:joinWav)(files),m,c,k,end:k+n};
+}
+// A near-silent hiss, far too quiet to notice, that keeps the app "playing" while the next part is being made.
+const hush=(()=>{const n=8000*60,b=new ArrayBuffer(44+n*2),d=new DataView(b),w=(o,s)=>{for(let i=0;i<4;i++)d.setUint8(o+i,s.charCodeAt(i))};
+  w(0,'RIFF');d.setUint32(4,36+n*2,true);w(8,'WAVE');w(12,'fmt ');d.setUint32(16,16,true);d.setUint16(20,1,true);d.setUint16(22,1,true);d.setUint32(24,8000,true);d.setUint32(28,16000,true);d.setUint16(32,2,true);d.setUint16(34,16,true);w(36,'data');d.setUint32(40,n*2,true);
+  const o=new Int16Array(b,44);for(let i=0;i<n;i++)o[i]=Math.random()*48-24;return URL.createObjectURL(new Blob([b],{type:'audio/wav'}))})();
+
 // ================= player =================
-let run=0,playing=false,paused=false,over=null,unit=null,url=null,sleepAt=0,armed=false;
-audio.onended=()=>over?.(true);audio.onerror=()=>{if(playing&&audio.src)over?.(false)};
-audio.onpause=()=>{if(playing&&!audio.ended&&!paused){paused=true;face()}};
-audio.onplay=()=>{if(playing&&paused){paused=false;face()}};
-function face(){$('play').textContent=playing&&!paused?'Pause':'Listen';if('mediaSession'in navigator)navigator.mediaSession.playbackState=playing?(paused?'paused':'playing'):'none'}
-function stop(){run++;playing=paused=false;audio.pause();over?.(false);over=null;unit=null;document.querySelector('#text .on')?.classList.remove('on');face()}
+let run=0,playing=false,paused=false,over=null,unit=null,url=null,sleepAt=0,now=null,soon=null,making=false;
+audio.onended=()=>over?.(true);audio.onerror=()=>{if(playing&&now)over?.(false)};
+audio.onpause=()=>{if(playing&&!audio.ended&&audio.paused&&!paused){paused=true;face()}};
+audio.onplay=()=>{if(playing&&paused&&!audio.paused){paused=false;face()}};
+function face(){$('play').textContent=playing&&!paused?'Pause':'Listen';if('mediaSession'in navigator)navigator.mediaSession.playbackState=playing?(paused?'paused':'playing'):'none';hold()}
+function drop(t){if(t?.url)URL.revokeObjectURL(t.url)}
+function stop(){run++;playing=paused=false;audio.pause();audio.loop=false;over?.(false);over=null;unit=null;drop(now);drop(soon);now=soon=null;making=false;document.querySelector('#text .on')?.classList.remove('on');face();face2()}
 function pause(){paused=true;audio.pause();face()}
-function resume(){if(!playing)return;paused=false;if(armed)audio.play().catch(()=>{});face()}
-function light(u){const b=blocks[u.i];if(!b)return;const o=document.querySelector('#text .on');if(o===b)return;o?.classList.remove('on');b.classList.add('on');
+function resume(){if(!playing)return;paused=false;audio.play().catch(()=>{});face()}
+function light(u){if(onPage!==u.c)return;const b=blocks[u.i];if(!b)return;const o=document.querySelector('#text .on');if(o===b)return;o?.classList.remove('on');b.classList.add('on');
   const r=b.getBoundingClientRect(),p=$('page').getBoundingClientRect();if(r.top<p.top||r.bottom>p.top+p.height*.8)$('page').scrollTo({top:$('page').scrollTop+r.top-p.top-24,behavior:document.hidden||matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth'})}
+function start(src,loop){
+  audio.loop=loop;audio.src=src;audio.defaultPlaybackRate=audio.playbackRate=loop?1:+$('rate').value;audio.preservesPitch=true;const me=run;
+  if(!paused)audio.play().catch(e=>{if(e.name==='NotAllowedError'&&me===run&&playing){paused=true;face();note('Ready. Tap Listen to start.')}});
+}
+function reach(u){if(unit===u)return;unit=u;at={c:u.c,k:u.k};if(heard[ch(u.c)]){heard[ch(u.c)]=Date.now();save('heard',heard)}light(u);if(onPage===u.c)keep(u.i);pump()}
+audio.ontimeupdate=()=>{
+  if(!playing)return;
+  if(sleepAt&&Date.now()>sleepAt){sleepAt=0;$('sleep').value='0';stop();note('Sleep timer finished.');return}
+  if(!now)return;const t=audio.currentTime;let j=now.starts.length-1;while(j>0&&now.starts[j]>t+.02)j--;reach(now.m.units[now.k+j]);
+  if(!soon&&!making&&now.secs-t<25*audio.playbackRate)follow(now);
+};
+const after=async c=>{for(c++;c<book.spine.length;c++){const m=await build(c);if(!book)return null;if(m.units.length)return{m,c}}return null};
+// Gets the following track ready before the present one ends.
+async function follow(t){
+  making=true;const me=run;
+  try{let m=t.m,c=t.c,k=t.end;if(k>=m.units.length){const a=await after(c);if(!a||me!==run)return;({m,c}=a);k=0}
+    const x=await track(m,c,k);if(me!==run)return;if(x&&now===t){x.url=URL.createObjectURL(x.blob);soon=x}}catch{}
+  finally{if(me===run)making=false}
+}
 async function playFrom(i){
-  stop();const me=++run;playing=true;face();
-  let m=await build(cur);if(me!==run)return;
-  let k=m.units.findIndex(u=>u.i>=i);if(k<0)k=m.units.length;
+  stop();const me=++run;playing=true;face();start(hush,true); // starts inside the tap, so the phone allows sound
   try{
+    let c=cur,m=await build(c);if(me!==run)return;
+    let k=m.units.findIndex(u=>u.i>=i),miss=0;if(k<0)k=m.units.length;
     for(;;){
       if(k>=m.units.length){ // next chapter; ones with nothing to say are passed over
-        const old=cur;let c=cur+1;for(;c<book.spine.length;c++){if((await build(c)).units.length)break}
-        if(me!==run)return;
-        if(c>=book.spine.length){stop();hear(old);note('End of the book.');return}
-        m=await build(c);at={c,k:0};if(!await show(c)||me!==run)return;k=0;
-        hear(old);
+        const old=c,a=await after(c);if(me!==run)return;
+        if(!a){stop();hear(old);note('End of the book.');return}
+        ({m,c}=a);k=0;at={c,k};hear(old);
+        show(c).then(ok=>{if(ok&&me===run&&unit){light(unit);keep(unit.i)}}); // the page catches up; the sound does not wait for it
         meta();
       }
-      armed=false;const u=unit=m.units[k];at={c:u.c,k};if(heard[ch(u.c)]>0)heard[ch(u.c)]=Date.now();light(u);keep(u.i);
-      const slow=setTimeout(()=>{if(!loading&&me===run)note('Making the voice…')},700);
-      const get=clip(u);pump();
-      let wav;try{wav=await get}finally{clearTimeout(slow)}
-      if(me!==run)return;if($('note').firstElementChild.textContent==='Making the voice…')note('');
-      if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(wav);
-      const done=new Promise(r=>over=r);
-      audio.src=url;audio.defaultPlaybackRate=audio.playbackRate=+$('rate').value;audio.preservesPitch=true;armed=true;meta();
-      if(!paused)await audio.play().catch(e=>{if(e.name==='NotAllowedError'&&me===run){paused=true;face();note('Ready. Tap Listen to start.')}});
-      pump();
-      if(!await done&&me===run)throw Error('This passage could not be played.');if(me!==run)return;
-      if(sleepAt&&Date.now()>sleepAt){sleepAt=0;$('sleep').value='0';stop();note('Sleep timer finished.');return}
-      k++;
+      let t=soon&&soon.c===c&&soon.k===k?soon:null;if(!t)drop(soon);soon=null;
+      if(!t){
+        const u=m.units[k];if(audio.src!==hush){now=null;start(hush,true)}reach(u);
+        const slow=setTimeout(()=>{if(!loading&&me===run)note('Making the voice…')},700);
+        let first;const get=clip(u);pump();
+        try{first=await get;miss=0}catch(e){if(me!==run)return;if(!ready||++miss>2)throw e;bad.add(key(u));k++;continue}finally{clearTimeout(slow)}
+        if(me!==run)return;if($('note').firstElementChild.textContent==='Making the voice…')note('');
+        t=await track(m,c,k,first);if(me!==run)return;t.url=URL.createObjectURL(t.blob);
+      }
+      const old=now;now=t;const done=new Promise(r=>over=r);start(t.url,false);drop(old);meta();reach(m.units[k]);
+      const ok=await done;if(me!==run)return;if(!ok)throw Error('This passage could not be played.');
+      k=t.end;
     }
   }catch(e){if(me===run){stop();note(e.message)}}
 }
@@ -332,7 +388,7 @@ if('mediaSession'in navigator)for(const[a,f]of[['play',()=>resume()],['pause',()
 $('file').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
   const data=await f.arrayBuffer(),id=(f.name+' '+f.size).replace(/\|/g,'_');
   if(await openBook(data,id)){try{await db('books','readwrite',s=>s.put({id,data}))}catch{note('No room to save this book on the phone. You can still read it now.')}navigator.storage?.persist?.().catch(()=>{})}};
-$('back').onclick=()=>{if(!playing)keep();stop();prep=false;lock?.release().catch(()=>{});lock=null;turn++;$('dict').hidden=true;book=null;$('read').hidden=true;$('home').hidden=false;shelf()};
+$('back').onclick=()=>{if(!playing)keep();prep=false;stop();turn++;$('dict').hidden=true;book=null;$('read').hidden=true;$('home').hidden=false;shelf()};
 $('prev').onclick=()=>jump(cur-1);$('next').onclick=$('more').onclick=()=>jump(cur+1);
 async function jump(c,h){const was=playing&&!paused;stop();if(await go(c,h)&&was)playFrom(h?top1():0)}
 $('rew').onclick=()=>step(-1);$('fwd').onclick=()=>step(1);
@@ -373,13 +429,13 @@ $('shut').onclick=()=>{$('dict').hidden=true;getSelection().removeAllRanges()};
 $('list').onclick=()=>{const now=book.toc.reduce((a,t,k)=>t.c<=cur?k:a,-1);
   $('toc').replaceChildren(...book.toc.map((t,k)=>{const b=document.createElement('button');b.textContent=t.t;if(k===now)b.className='now';b.onclick=()=>{$('toc').close();jump(t.c,t.hash)};return b}));
   $('toc').showModal();$('toc').querySelector('.now')?.scrollIntoView({block:'center'})};
-$('opts').onclick=()=>{$('hint').textContent=pace?'Your phone makes speech at '+pace.toFixed(1)+'× listening speed.'+(pace<1.2?' That is tight, so tap Prepare whole book before you listen, or try the Faster engine.':''):'The first time you listen, the voice is downloaded. Use Wi-Fi.';face2();$('dict').hidden=true;$('set').showModal()};
+$('opts').onclick=()=>{$('hint').textContent=pace?'Your phone makes speech at '+pace.toFixed(1)+'× listening speed.'+(pace<1.2?' That is tight, so tap Prepare chapters before you listen, or try the Faster engine.':''):'The first time you listen, the voice is downloaded. Use Wi-Fi.';face2();$('dict').hidden=true;$('set').showModal()};
 $('done').onclick=()=>$('set').close();
 for(const i of['toc','set'])$(i).onclick=e=>{if(e.target===$(i))$(i).close()};
 $('prep').onclick=()=>prep?endPrep():startPrep();$('halt').onclick=()=>endPrep();
 $('try').onclick=async()=>{stop();const me=run;$('hint').textContent='Making a sample…';
   try{const m=await build(cur),u=m.units.find(u=>u.text.length>30)||m.units[0]||{c:cur,text:'This is how I sound when I read your book.',pause:.1},w=await clip(u);if(me!==run)return;
-    if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(w);audio.src=url;audio.playbackRate=+$('rate').value;await audio.play();$('hint').textContent=''}
+    if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(w);audio.loop=false;audio.src=url;audio.playbackRate=+$('rate').value;await audio.play();$('hint').textContent=''}
   catch(e){$('hint').textContent=e.message}};
 let size=load('size',19);const setSize=d=>{const a=blocks[top1()];size=Math.min(34,Math.max(14,size+d));$('text').style.fontSize=size+'px';save('size',size);if(d)a?.scrollIntoView()};
 $('less').onclick=()=>setSize(-2);$('plus').onclick=()=>setSize(2);setSize(0);
@@ -389,11 +445,12 @@ $('rate').onchange=()=>{save('rate',$('rate').value);audio.defaultPlaybackRate=a
 const again=()=>{const i=unit?.i,was=playing&&!paused;bad.clear();stop();face2();if(was)playFrom(i??top1());else if(prep)pump()};
 $('voice').onchange=()=>{save('voice',$('voice').value);again()};
 $('engine').onchange=()=>{save('engine',$('engine').value);stop();endPrep();for(const id in calls)calls[id].no(Error('Voice engine changed.'));calls={};worker?.terminate();worker=ready=null;pace=null;save('pace',null)};
+$('awake').checked=load('awake',true);$('awake').onchange=()=>{save('awake',$('awake').checked);hold()};
 $('expire').onchange=()=>{save('expire',$('expire').value);sweep()};
 const lay=()=>{const a=blocks[top1()],y=$('page').scrollTop;$('text').classList.toggle('just',$('just').checked);$('text').style.setProperty('--side',$('side').value);save('just',$('just').checked);save('side',$('side').value);if(y>0)a?.scrollIntoView()};
 $('just').onchange=$('side').onchange=lay;lay();
 $('wipe').onclick=async()=>{const b=$('wipe');if(b.textContent!=='Sure? Tap again'){const t=b.textContent;b.textContent='Sure? Tap again';setTimeout(()=>b.textContent=t,4000);return}stop();endPrep();await wipe(book.id+'|',book.id+'|~');await stock();$('hint').textContent='The audio for this book is deleted. The book itself is kept.'};
-$('skip').onchange=async()=>{save('skip',$('skip').checked);const i=unit?.i??top1(),was=playing&&!paused;stop();made={};plan={};await show(cur,i);if(was)playFrom(i);else if(prep)pump()};
+$('skip').onchange=async()=>{save('skip',$('skip').checked);const i=unit?.i??top1(),was=playing&&!paused;stop();made={};scope=[];await show(cur,i);if(was)playFrom(i);else if(prep)pump()};
 $('sleep').onchange=()=>{const m=+$('sleep').value;sleepAt=m?Date.now()+m*6e4:0};
 shelf();
 
